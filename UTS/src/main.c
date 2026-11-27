@@ -1,17 +1,11 @@
 #include "stm32f4xx_hal.h"
-#include <string.h>
-#include <stdio.h>
 #include <stdint.h>
-#define PACKET_SIZE         50U     // Ukuran buffer teks per baris
-#define FIFO_CAPACITY       20U     // Kapasitas antrean ring buffer
-#define DEBOUNCE_TIME_MS    50U     // Debounce tombol eksternal: 50 ms
 
-typedef struct {
-    char buffer[FIFO_CAPACITY][PACKET_SIZE];
-    volatile uint8_t head;
-    volatile uint8_t tail;
-    volatile uint8_t count;
-} PacketFIFO_t;
+// Protokol paket 7 byte (6 byte payload + 1 byte checksum mod-256)
+#define PACKET_SIZE     7U
+#define HDR_CMD         0x55U
+#define HDR_BTN         0xAAU
+#define DEBOUNCE_MS     50U
 
 ADC_HandleTypeDef  hadc1;
 DMA_HandleTypeDef  hdma_adc1;
@@ -19,17 +13,22 @@ TIM_HandleTypeDef  htim2;
 UART_HandleTypeDef huart1;
 DMA_HandleTypeDef  hdma_usart1_tx;
 
-volatile uint16_t adc_dma_buf[3];           // Buffer DMA 3 Potensio (PA1, PA2, PA3)
-char              uart_tx_buf[PACKET_SIZE]; // Buffer aktif yang dikirim DMA TX
-PacketFIFO_t      tx_fifo = {0};
-volatile uint8_t  uart_tx_busy = 0;
-
-/* Variabel Penampung Karakter Keyboard dari PC (UART RX) */
+volatile uint16_t adc_dma_buf[3];
+volatile uint16_t adc_snap[3];
+uint8_t           tx_pkt[PACKET_SIZE];
+uint8_t           rx_pkt[PACKET_SIZE];
 uint8_t           rx_byte = 0;
+uint8_t           rx_idx = 0;
 
-/* Variabel Push Button Eksternal */
+// Flag independen per sumber agar ADC, Button, dan UART RX berjalan bersamaan tanpa saling blokir
+volatile uint8_t  adc_ready = 0;
+volatile uint8_t  btn_ready = 0;
+volatile uint8_t  rx_ack[4] = {0};
 volatile uint32_t last_btn_tick = 0;
-volatile uint32_t btn_press_counter = 0;
+volatile uint32_t btn_count = 0;
+
+static const uint8_t  led_cmds[4] = {'U', 'I', 'O', 'P'};
+static const uint16_t led_pins[4] = {GPIO_PIN_12, GPIO_PIN_13, GPIO_PIN_14, GPIO_PIN_15};
 
 void SystemClock_Config(void);
 static void MX_GPIO_Init(void);
@@ -38,47 +37,14 @@ static void MX_ADC1_Init(void);
 static void MX_TIM2_Init(void);
 static void MX_USART1_UART_Init(void);
 
-uint8_t FIFO_Push(PacketFIFO_t *fifo, const char *msg);
-uint8_t FIFO_Pop(PacketFIFO_t *fifo, char *msg);
-
-/*FUNGSI FIFO RING BUFFER*/
-uint8_t FIFO_Push(PacketFIFO_t *fifo, const char *msg)
+// Hitung checksum penjumlahan 6 byte pertama modulo 256
+static uint8_t Calc_Checksum(const uint8_t *buf)
 {
-    uint8_t status = 0;
-    uint32_t primask = __get_PRIMASK();
-    __disable_irq();
-
-    if (fifo->count < FIFO_CAPACITY) {
-        strncpy(fifo->buffer[fifo->head], msg, PACKET_SIZE - 1);
-        fifo->buffer[fifo->head][PACKET_SIZE - 1] = '\0';
-        fifo->head = (fifo->head + 1U) % FIFO_CAPACITY;
-        fifo->count++;
-        status = 1;
+    uint16_t sum = 0;
+    for (uint8_t i = 0; i < 6U; i++) {
+        sum += buf[i];
     }
-
-    if (!primask) {
-        __enable_irq();
-    }
-    return status;
-}
-
-uint8_t FIFO_Pop(PacketFIFO_t *fifo, char *msg)
-{
-    uint8_t status = 0;
-    uint32_t primask = __get_PRIMASK();
-    __disable_irq();
-
-    if (fifo->count > 0U) {
-        strncpy(msg, fifo->buffer[fifo->tail], PACKET_SIZE);
-        fifo->tail = (fifo->tail + 1U) % FIFO_CAPACITY;
-        fifo->count--;
-        status = 1;
-    }
-
-    if (!primask) {
-        __enable_irq();
-    }
-    return status;
+    return (uint8_t)(sum & 0xFFU);
 }
 
 int main(void)
@@ -92,118 +58,128 @@ int main(void)
     MX_TIM2_Init();
     MX_USART1_UART_Init();
 
-    /* 1. Mulai dengarkan input 1-byte keyboard dari PC via Interrupt */
-    HAL_UART_Receive_IT(&huart1, &rx_byte, 1);
-
-    /* 2. Mulai DMA ADC Circular 3 Channel (PA1, PA2, PA3) */
-    HAL_ADC_Start_DMA(&hadc1, (uint32_t*)adc_dma_buf, 3);
-
-    /* 3. Mulai Hardware Timer 2 TRGO (50 Hz / 20 ms) */
+    HAL_UART_Receive_IT(&huart1, &rx_byte, 1U);
+    HAL_ADC_Start_DMA(&hadc1, (uint32_t *)adc_dma_buf, 3U);
     HAL_TIM_Base_Start(&htim2);
 
     while (1)
     {
-        /* Non-Blocking Arbiter untuk transmisi serial */
-        if ((uart_tx_busy == 0U) && (tx_fifo.count > 0U))
+        // Arbiter non-blocking memakai state TX bawaan HAL (7 byte @ 115200 bps = ~0.61 ms)
+        if (huart1.gState == HAL_UART_STATE_READY)
         {
-            if (FIFO_Pop(&tx_fifo, uart_tx_buf) == 1U)
+            if (btn_ready)
             {
-                uart_tx_busy = 1U;
-                uint16_t len = (uint16_t)strlen(uart_tx_buf);
-                if (HAL_UART_Transmit_DMA(&huart1, (uint8_t*)uart_tx_buf, len) != HAL_OK)
+                btn_ready = 0U;
+                uint32_t cnt = btn_count;
+                tx_pkt[0] = HDR_BTN;
+                tx_pkt[1] = 0x01U;
+                tx_pkt[2] = (uint8_t)((cnt >> 24) & 0xFFU);
+                tx_pkt[3] = (uint8_t)((cnt >> 16) & 0xFFU);
+                tx_pkt[4] = (uint8_t)((cnt >> 8)  & 0xFFU);
+                tx_pkt[5] = (uint8_t)(cnt & 0xFFU);
+                tx_pkt[6] = Calc_Checksum(tx_pkt);
+                HAL_UART_Transmit_DMA(&huart1, tx_pkt, PACKET_SIZE);
+                continue;
+            }
+
+            uint8_t sent_ack = 0U;
+            for (uint8_t i = 0; i < 4U; i++)
+            {
+                if (rx_ack[i])
                 {
-                    uart_tx_busy = 0U;
+                    rx_ack[i] = 0U;
+                    tx_pkt[0] = HDR_CMD;
+                    tx_pkt[1] = led_cmds[i];
+                    tx_pkt[2] = (uint8_t)HAL_GPIO_ReadPin(GPIOD, led_pins[i]);
+                    tx_pkt[3] = 0U;
+                    tx_pkt[4] = 0U;
+                    tx_pkt[5] = 0U;
+                    tx_pkt[6] = Calc_Checksum(tx_pkt);
+                    HAL_UART_Transmit_DMA(&huart1, tx_pkt, PACKET_SIZE);
+                    sent_ack = 1U;
+                    break;
                 }
+            }
+            if (sent_ack) {
+                continue;
+            }
+
+            if (adc_ready)
+            {
+                adc_ready = 0U;
+                for (uint8_t i = 0; i < 3U; i++)
+                {
+                    uint16_t val = adc_snap[i];
+                    tx_pkt[i * 2U]      = (uint8_t)((val >> 8) & 0xFFU);
+                    tx_pkt[i * 2U + 1U] = (uint8_t)(val & 0xFFU);
+                }
+                tx_pkt[6] = Calc_Checksum(tx_pkt);
+                HAL_UART_Transmit_DMA(&huart1, tx_pkt, PACKET_SIZE);
             }
         }
     }
 }
 
+// Terima paket 7 byte dari PC dengan sinkronisasi header 0x55 dan validasi checksum
 void HAL_UART_RxCpltCallback(UART_HandleTypeDef *huart)
 {
     if (huart->Instance == USART1)
     {
-        char resp[PACKET_SIZE] = {0};
-
-        switch (rx_byte)
+        if (rx_idx != 0U || rx_byte == HDR_CMD)
         {
-            case 'U':
-            case 'u':
-                HAL_GPIO_TogglePin(GPIOD, GPIO_PIN_12); // Toggle LED Hijau
-                snprintf(resp, sizeof(resp), ">>> [PC] Tombol 'U' -> Toggle LED Hijau\r\n");
-                FIFO_Push(&tx_fifo, resp);
-                break;
-
-            case 'I':
-            case 'i':
-                HAL_GPIO_TogglePin(GPIOD, GPIO_PIN_13); // Toggle LED Oranye
-                snprintf(resp, sizeof(resp), ">>> [PC] Tombol 'I' -> Toggle LED Oranye\r\n");
-                FIFO_Push(&tx_fifo, resp);
-                break;
-
-            case 'O':
-            case 'o':
-                HAL_GPIO_TogglePin(GPIOD, GPIO_PIN_14); // Toggle LED Merah
-                snprintf(resp, sizeof(resp), ">>> [PC] Tombol 'O' -> Toggle LED Merah\r\n");
-                FIFO_Push(&tx_fifo, resp);
-                break;
-
-            case 'P':
-            case 'p':
-                HAL_GPIO_TogglePin(GPIOD, GPIO_PIN_15); // Toggle LED Biru
-                snprintf(resp, sizeof(resp), ">>> [PC] Tombol 'P' -> Toggle LED Biru\r\n");
-                FIFO_Push(&tx_fifo, resp);
-                break;
-
-            default:
-                break;
+            rx_pkt[rx_idx++] = rx_byte;
+            if (rx_idx >= PACKET_SIZE)
+            {
+                rx_idx = 0U;
+                if (Calc_Checksum(rx_pkt) == rx_pkt[6])
+                {
+                    uint8_t cmd = (rx_pkt[1] >= 'a' && rx_pkt[1] <= 'z')
+                                  ? (uint8_t)(rx_pkt[1] - 32U)
+                                  : rx_pkt[1];
+                    for (uint8_t i = 0; i < 4U; i++)
+                    {
+                        if (cmd == led_cmds[i])
+                        {
+                            HAL_GPIO_TogglePin(GPIOD, led_pins[i]);
+                            rx_ack[i] = 1U;
+                            break;
+                        }
+                    }
+                }
+            }
         }
-
-        HAL_UART_Receive_IT(&huart1, &rx_byte, 1);
+        HAL_UART_Receive_IT(&huart1, &rx_byte, 1U);
     }
 }
 
+// Interrupt tombol eksternal PB0 (Active-Low) dengan non-blocking debounce 50 ms
 void HAL_GPIO_EXTI_Callback(uint16_t GPIO_Pin)
 {
     if (GPIO_Pin == GPIO_PIN_0)
     {
-        uint32_t current_tick = HAL_GetTick();
-        if ((current_tick - last_btn_tick) >= DEBOUNCE_TIME_MS)
+        uint32_t now = HAL_GetTick();
+        if ((now - last_btn_tick) >= DEBOUNCE_MS)
         {
             if (HAL_GPIO_ReadPin(GPIOB, GPIO_PIN_0) == GPIO_PIN_RESET)
             {
-                last_btn_tick = current_tick;
-                btn_press_counter++;
-
+                last_btn_tick = now;
+                btn_count++;
                 HAL_GPIO_TogglePin(GPIOD, GPIO_PIN_13);
-
-                char msg[PACKET_SIZE];
-                snprintf(msg, sizeof(msg), ">>> [BTN] Ditekan! Total: %lu\r\n", btn_press_counter);
-                FIFO_Push(&tx_fifo, msg);
+                btn_ready = 1U;
             }
         }
     }
 }
 
-void HAL_ADC_ConvCpltCallback(ADC_HandleTypeDef* hadc)
+// Callback DMA setelah 3 channel ADC1 (PA1, PA2, PA3) selesai disampling serentak
+void HAL_ADC_ConvCpltCallback(ADC_HandleTypeDef *hadc)
 {
     if (hadc->Instance == ADC1)
     {
-        uint16_t ch1 = adc_dma_buf[0] & 0x0FFFU; // PA1
-        uint16_t ch2 = adc_dma_buf[1] & 0x0FFFU; // PA2
-        uint16_t ch3 = adc_dma_buf[2] & 0x0FFFU; // PA3
-
-        char msg[PACKET_SIZE];
-        snprintf(msg, sizeof(msg), "P1:%04u | P2:%04u | P3:%04u\r\n", ch1, ch2, ch3);
-        FIFO_Push(&tx_fifo, msg);
-    }
-}
-
-void HAL_UART_TxCpltCallback(UART_HandleTypeDef *huart)
-{
-    if (huart->Instance == USART1)
-    {
-        uart_tx_busy = 0U;
+        adc_snap[0] = adc_dma_buf[0] & 0x0FFFU;
+        adc_snap[1] = adc_dma_buf[1] & 0x0FFFU;
+        adc_snap[2] = adc_dma_buf[2] & 0x0FFFU;
+        adc_ready = 1U;
     }
 }
 
@@ -211,36 +187,18 @@ void HAL_UART_ErrorCallback(UART_HandleTypeDef *huart)
 {
     if (huart->Instance == USART1)
     {
-        uart_tx_busy = 0U;
-        HAL_UART_Receive_IT(&huart1, &rx_byte, 1);
+        rx_idx = 0U;
+        HAL_UART_Receive_IT(&huart1, &rx_byte, 1U);
     }
 }
 
-void SysTick_Handler(void)
-{
-    HAL_IncTick();
-}
+void SysTick_Handler(void)          { HAL_IncTick(); }
+void EXTI0_IRQHandler(void)         { HAL_GPIO_EXTI_IRQHandler(GPIO_PIN_0); }
+void DMA2_Stream0_IRQHandler(void)  { HAL_DMA_IRQHandler(&hdma_adc1); }
+void DMA2_Stream7_IRQHandler(void)  { HAL_DMA_IRQHandler(&hdma_usart1_tx); }
+void USART1_IRQHandler(void)        { HAL_UART_IRQHandler(&huart1); }
 
-void EXTI0_IRQHandler(void)
-{
-    HAL_GPIO_EXTI_IRQHandler(GPIO_PIN_0);
-}
-
-void DMA2_Stream0_IRQHandler(void)
-{
-    HAL_DMA_IRQHandler(&hdma_adc1);
-}
-
-void DMA2_Stream7_IRQHandler(void)
-{
-    HAL_DMA_IRQHandler(&hdma_usart1_tx);
-}
-
-void USART1_IRQHandler(void)
-{
-    HAL_UART_IRQHandler(&huart1);
-}
-
+// Clock sistem: HSE 8 MHz -> PLL 168 MHz (AHB 168 MHz, APB1 42 MHz, APB2 84 MHz)
 void SystemClock_Config(void)
 {
     RCC_OscInitTypeDef RCC_OscInitStruct = {0};
@@ -279,26 +237,22 @@ static void MX_GPIO_Init(void)
 
     HAL_GPIO_WritePin(GPIOD, GPIO_PIN_12 | GPIO_PIN_13 | GPIO_PIN_14 | GPIO_PIN_15, GPIO_PIN_RESET);
 
-    /* 4 LED Onboard (PD12=Hijau, PD13=Oranye, PD14=Merah, PD15=Biru) */
     GPIO_InitStruct.Pin = GPIO_PIN_12 | GPIO_PIN_13 | GPIO_PIN_14 | GPIO_PIN_15;
     GPIO_InitStruct.Mode = GPIO_MODE_OUTPUT_PP;
     GPIO_InitStruct.Pull = GPIO_NOPULL;
     GPIO_InitStruct.Speed = GPIO_SPEED_FREQ_LOW;
     HAL_GPIO_Init(GPIOD, &GPIO_InitStruct);
 
-    /* Push Button PB0: Active-Low dengan Internal Pull-Up */
     GPIO_InitStruct.Pin = GPIO_PIN_0;
     GPIO_InitStruct.Mode = GPIO_MODE_IT_FALLING;
     GPIO_InitStruct.Pull = GPIO_PULLUP;
     HAL_GPIO_Init(GPIOB, &GPIO_InitStruct);
 
-    /* Input Analog 3 Potensio: PA1, PA2, PA3 */
     GPIO_InitStruct.Pin = GPIO_PIN_1 | GPIO_PIN_2 | GPIO_PIN_3;
     GPIO_InitStruct.Mode = GPIO_MODE_ANALOG;
     GPIO_InitStruct.Pull = GPIO_NOPULL;
     HAL_GPIO_Init(GPIOA, &GPIO_InitStruct);
 
-    /* USART1 TX (PB6) dan RX (PB7) */
     GPIO_InitStruct.Pin = GPIO_PIN_6 | GPIO_PIN_7;
     GPIO_InitStruct.Mode = GPIO_MODE_AF_PP;
     GPIO_InitStruct.Pull = GPIO_PULLUP;
@@ -314,15 +268,14 @@ static void MX_DMA_Init(void)
 {
     __HAL_RCC_DMA2_CLK_ENABLE();
 
-    /* DMA2 Stream 0 untuk ADC1 */
     HAL_NVIC_SetPriority(DMA2_Stream0_IRQn, 1, 0);
     HAL_NVIC_EnableIRQ(DMA2_Stream0_IRQn);
 
-    /* DMA2 Stream 7 untuk USART1_TX */
     HAL_NVIC_SetPriority(DMA2_Stream7_IRQn, 1, 1);
     HAL_NVIC_EnableIRQ(DMA2_Stream7_IRQn);
 }
 
+// ADC1 Scan 3 channel (PA1-PA3) 12-bit dipicu TIM2 TRGO, transfer via DMA2 Circular
 static void MX_ADC1_Init(void)
 {
     ADC_ChannelConfTypeDef sConfig = {0};
@@ -357,9 +310,10 @@ static void MX_ADC1_Init(void)
     hadc1.Init.EOCSelection = ADC_EOC_SEQ_CONV;
     HAL_ADC_Init(&hadc1);
 
+    sConfig.SamplingTime = ADC_SAMPLETIME_84CYCLES;
+
     sConfig.Channel = ADC_CHANNEL_1;
     sConfig.Rank = 1;
-    sConfig.SamplingTime = ADC_SAMPLETIME_84CYCLES;
     HAL_ADC_ConfigChannel(&hadc1, &sConfig);
 
     sConfig.Channel = ADC_CHANNEL_2;
@@ -371,6 +325,7 @@ static void MX_ADC1_Init(void)
     HAL_ADC_ConfigChannel(&hadc1, &sConfig);
 }
 
+// Timer 2: TIM2CLK (84 MHz) / (8400 * 200) = 50 Hz (interval 20 ms) sebagai TRGO ADC
 static void MX_TIM2_Init(void)
 {
     TIM_ClockConfigTypeDef sClockSourceConfig = {0};
@@ -394,6 +349,7 @@ static void MX_TIM2_Init(void)
     HAL_TIMEx_MasterConfigSynchronization(&htim2, &sMasterConfig);
 }
 
+// USART1 (PB6=TX, PB7=RX) 115200 8N1: TX via DMA2 Stream7 Normal, RX via Interrupt
 static void MX_USART1_UART_Init(void)
 {
     __HAL_RCC_USART1_CLK_ENABLE();
@@ -412,7 +368,6 @@ static void MX_USART1_UART_Init(void)
 
     __HAL_LINKDMA(&huart1, hdmatx, hdma_usart1_tx);
 
-    /* Aktifkan mode TX dan RX */
     huart1.Instance = USART1;
     huart1.Init.BaudRate = 115200;
     huart1.Init.WordLength = UART_WORDLENGTH_8B;
@@ -423,7 +378,6 @@ static void MX_USART1_UART_Init(void)
     huart1.Init.OverSampling = UART_OVERSAMPLING_16;
     HAL_UART_Init(&huart1);
 
-    /* Untuk memproses Interrupt RX dan Callback TX */
     HAL_NVIC_SetPriority(USART1_IRQn, 1, 2);
     HAL_NVIC_EnableIRQ(USART1_IRQn);
 }

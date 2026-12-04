@@ -1,19 +1,13 @@
 #include "stm32f4xx_hal.h"
 #include "FreeRTOS.h"
 #include "task.h"
+#include "app.h"
 
-typedef struct {
-    uint16_t    pin;
-    uint32_t    period_ms;
-    const char *name;
-} LedCfg_t;
+UART_HandleTypeDef huart1;
 
-static const LedCfg_t led_cfg[4] = {
-    { GPIO_PIN_12,  250U, "LED_Green"  },
-    { GPIO_PIN_13,  500U, "LED_Orange" },
-    { GPIO_PIN_14, 1000U, "LED_Red"    },
-    { GPIO_PIN_15, 2000U, "LED_Blue"   }
-};
+static void SystemClock_Config(void);
+static void MX_GPIO_Init(void);
+static void MX_USART1_UART_Init(void);
 
 extern void xPortSysTickHandler(void);
 
@@ -25,15 +19,28 @@ void SysTick_Handler(void)
     }
 }
 
-static void Task_LED(void *pvParameters)
+int main(void)
 {
-    const LedCfg_t *cfg = (const LedCfg_t *)pvParameters;
-    TickType_t last_wake = xTaskGetTickCount();
-    const TickType_t freq = pdMS_TO_TICKS(cfg->period_ms);
+    HAL_Init();
+    SystemClock_Config();
+    MX_GPIO_Init();
+    MX_USART1_UART_Init();
 
-    for (;;) {
-        HAL_GPIO_TogglePin(GPIOD, cfg->pin);
-        vTaskDelayUntil(&last_wake, freq);
+#if ACTIVE_EXERCISE == 1
+    ex1_start();
+#elif ACTIVE_EXERCISE == 2
+    ex2_start();
+#elif ACTIVE_EXERCISE == 3
+    ex3_start();
+#elif ACTIVE_EXERCISE == 4
+    ex4_start();
+#else
+    #error "Pilih ACTIVE_EXERCISE antara 1, 2, 3, atau 4 di include/app.h"
+#endif
+
+    vTaskStartScheduler();
+
+    while (1) {
     }
 }
 
@@ -63,40 +70,51 @@ static void SystemClock_Config(void)
     if (HAL_RCC_ClockConfig(&clk, FLASH_LATENCY_5) != HAL_OK) { while (1); }
 }
 
-static void GPIO_Init(void)
+static void MX_GPIO_Init(void)
 {
     GPIO_InitTypeDef gpio = {0};
-    const uint16_t pins = GPIO_PIN_12 | GPIO_PIN_13 | GPIO_PIN_14 | GPIO_PIN_15;
 
+    __HAL_RCC_GPIOB_CLK_ENABLE();
     __HAL_RCC_GPIOD_CLK_ENABLE();
-    HAL_GPIO_WritePin(GPIOD, pins, GPIO_PIN_RESET);
 
-    gpio.Pin   = pins;
+    /* LED On-board: PD12 (Hijau), PD13 (Oranye), PD14 (Merah), PD15 (Biru) */
+    HAL_GPIO_WritePin(GPIOD, GPIO_PIN_12 | GPIO_PIN_13 | GPIO_PIN_14 | GPIO_PIN_15, GPIO_PIN_RESET);
+    gpio.Pin   = GPIO_PIN_12 | GPIO_PIN_13 | GPIO_PIN_14 | GPIO_PIN_15;
     gpio.Mode  = GPIO_MODE_OUTPUT_PP;
     gpio.Pull  = GPIO_NOPULL;
     gpio.Speed = GPIO_SPEED_FREQ_LOW;
     HAL_GPIO_Init(GPIOD, &gpio);
+
+    /* USART1: PB6 = TX, PB7 = RX */
+    gpio.Pin       = GPIO_PIN_6 | GPIO_PIN_7;
+    gpio.Mode      = GPIO_MODE_AF_PP;
+    gpio.Pull      = GPIO_PULLUP;
+    gpio.Speed     = GPIO_SPEED_FREQ_VERY_HIGH;
+    gpio.Alternate = GPIO_AF7_USART1;
+    HAL_GPIO_Init(GPIOB, &gpio);
 }
 
-int main(void)
+static void MX_USART1_UART_Init(void)
 {
-    HAL_Init();
-    SystemClock_Config();
-    GPIO_Init();
+    __HAL_RCC_USART1_CLK_ENABLE();
 
-    for (uint8_t i = 0U; i < 4U; i++) {
-        BaseType_t ok = xTaskCreate(Task_LED, led_cfg[i].name, configMINIMAL_STACK_SIZE,
-                                    (void *)&led_cfg[i], tskIDLE_PRIORITY + 1, NULL);
-        configASSERT(ok == pdPASS);
-    }
-
-    vTaskStartScheduler();
-    while (1);
+    huart1.Instance          = USART1;
+    huart1.Init.BaudRate     = 115200;
+    huart1.Init.WordLength   = UART_WORDLENGTH_8B;
+    huart1.Init.StopBits     = UART_STOPBITS_1;
+    huart1.Init.Parity       = UART_PARITY_NONE;
+    huart1.Init.Mode         = UART_MODE_TX_RX;
+    huart1.Init.HwFlowCtl    = UART_HWCONTROL_NONE;
+    huart1.Init.OverSampling = UART_OVERSAMPLING_16;
+    if (HAL_UART_Init(&huart1) != HAL_OK) { while (1); }
 }
 
 void vApplicationStackOverflowHook(TaskHandle_t xTask, char *pcTaskName)
 {
-    (void)xTask; (void)pcTaskName;
+    (void)xTask;
+    (void)pcTaskName;
+    /* Nyalakan semua LED sebagai indikator visual Stack Overflow */
+    HAL_GPIO_WritePin(GPIOD, GPIO_PIN_12 | GPIO_PIN_13 | GPIO_PIN_14 | GPIO_PIN_15, GPIO_PIN_SET);
     taskDISABLE_INTERRUPTS();
     for (;;);
 }
